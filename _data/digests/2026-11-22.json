@@ -1,0 +1,279 @@
+{
+ "issue": 2,
+ "date": "2026-11-22",
+ "window": {
+  "from": "2026-11-15",
+  "to": "2026-11-22"
+ },
+ "headline": "vLLM v0.34 makes the extensible KV cache the default, moves to 64-token blocks, and removes Model Runner V1",
+ "tldr": "vLLM v0.34.0 (1,061 commits, 412 contributors) sizes the KV cache from memory left after CUDA-graph capture. MiniMax-M3 on H200 goes from 433k to 672k cached tokens, but per-token decode latency rose 6–18% on some models at concurrency 128. Merged PRs this week were mostly fusion work: norm+quant, GDN MTP decode, ROCm DeepSeek-V4.1. Outside vLLM, three inference providers disclosed data incidents, and Cerebras now runs GPU prefill with CS-3 decode in production. Read first: **#67966**, a paged-attention bug caused by stale block-table entries.",
+ "stats": [
+  {
+   "value": "400",
+   "label": "vLLM PRs merged"
+  },
+  {
+   "value": "1,061",
+   "label": "commits in vLLM v0.34.0"
+  },
+  {
+   "value": "65",
+   "label": "papers scanned"
+  }
+ ],
+ "building": {
+  "note": "Site work this week: an Astro rebuild, the Rundown renderer and pipeline, and an interactive roofline figure on the home page. A NeetCode practice repo also started.",
+  "repos": [
+   {
+    "name": "brayd-1573.github.io",
+    "url": "https://github.com/brayd-1573/brayd-1573.github.io",
+    "commits": 9,
+    "highlights": [
+     "Rebuilt the site with Astro, including the Rundown renderer and Node CI",
+     "Interactive roofline replaces the batching band on the home page",
+     "Weekly Inference Rundown tab and generation tooling"
+    ]
+   },
+   {
+    "name": "neetcode-submissions",
+    "url": "https://github.com/brayd-1573/neetcode-submissions",
+    "commits": 3,
+    "highlights": [
+     "Repo initialized with a first submission (two-integer-sum)"
+    ]
+   }
+  ],
+  "upstream": []
+ },
+ "prs": [
+  {
+   "number": 67966,
+   "title": "[ROCm][Bugfix] Null stale block-table entries after the KV cache sizing shrink",
+   "url": "https://github.com/vllm-project/vllm/pull/67966",
+   "area": "kv-cache",
+   "summary": "`gather_block_tables` copies only each row's first `num_blocks` entries, so the rest of the row keeps block ids from earlier steps. After #67485 freed warmup KV blocks, those ids pointed at unmapped memory. AITER's Gluon `unified_attention` on MI355X loads a whole K/V tile without a mask, so it read block 1025 for a row with `seq_len=2` and faulted. The fix zeroes the forward-pass block tables once at startup. Block 0 is the null block, so zeroing is safe.",
+   "why_it_matters": "This is a real paged-attention failure mode: block-table padding is part of the contract between the scheduler and the kernel. The Triton kernels mask these loads, which is why only one backend crashed. Worth checking whether your `tiny-vllm` kernels mask past `seq_len` or rely on clean padding.",
+   "read_the_diff": true
+  },
+  {
+   "number": 67393,
+   "title": "[Perf][Qwen3.5] Fuse dynamic per-token FP8 input quant into the Gemma add-RMSNorm",
+   "url": "https://github.com/vllm-project/vllm/pull/67393",
+   "area": "kernels",
+   "summary": "Folds `dynamic_per_token_scaled_fp8_quant` into the fused residual-add + RMSNorm kernel for FP8-dynamic checkpoints. That removes 128 kernel launches per decode step on a 64-layer model. Norm+quant is **1.6–1.9×** faster at M=1–64 and 1.27–1.56× at prefill sizes on SM120. End-to-end TPOT drops 1.2% (c1) and 1.7% (c8) on Qwen3.6-27B FP8, with codes bitwise-equal to the unfused chain on almost every row.",
+   "why_it_matters": "This shows why decode is launch- and bandwidth-bound: a 4.5 µs kernel becomes 2.8 µs because the activation is read once instead of twice. It also shows how vLLM expects a fusion to be validated: a correctness contract, a microbenchmark table, then E2E TPOT with confidence intervals.",
+   "read_the_diff": true
+  },
+  {
+   "number": 69065,
+   "title": "[Kernel][GDN] Faster fused CUDA MTP decode for 16-bit recurrent state",
+   "url": "https://github.com/vllm-project/vllm/pull/69065",
+   "area": "kernels",
+   "summary": "Adds a separate Gated DeltaNet multi-token-prediction decode kernel for BF16/FP16 recurrent state, adapted from FlashInfer's `cake_gdn`. At 16 bits the old kernel was bound by warp-shuffle reductions, not memory: it reached ~4.0 TB/s, and the new one reaches 5.8–6.3 TB/s at 32+ requests. The kernel is **1.3–1.6×** faster and decode steps are up to 5.3% faster on Qwen3.8-Flash-Next-FP8 (GB300), with bitwise-identical outputs.",
+   "why_it_matters": "A good roofline case study. Halving the state bytes didn't help until the reduction pattern stopped being the bottleneck. The PR's table lists achieved TB/s per batch size, which is how you should report your own kernels.",
+   "read_the_diff": false
+  }
+ ],
+ "contribute": [
+  {
+   "number": 40544,
+   "title": "[Feature]: Integrate fused kMoEFinalizeARResidualRMSNorm from FlashInfer",
+   "url": "https://github.com/vllm-project/vllm/issues/40544",
+   "difficulty": "stretch",
+   "fit": 3,
+   "why_you": "It's the same kind of work as #67393 above: replace a chain of ops (MoE finalize → residual add → all-reduce → RMSNorm) with one FlashInfer kernel, using a torch.compile pattern pass. You know RMSNorm and residual fusion from `tiny-llm`. The hard parts are the torch.compile pass machinery and needing 2+ GPUs to test the all-reduce.",
+   "first_steps": [
+    "Read FlashInfer PR flashinfer-ai/flashinfer#2982 for the kernel's signature and constraints",
+    "Open `vllm/compilation/` and find the existing all-reduce + RMSNorm fusion pass to use as a template",
+    "Check whether `moe_finalize` is still inside the wrapped `fused_moe` custom op, as the issue warns. If it is, that has to be split out first.",
+    "Ask on the issue whether a maintainer will review before you start, and get access to a 2-GPU box for testing"
+   ],
+   "status": "Unclaimed: no assignee, no open PR mentions it, last activity Sep 1"
+  },
+  {
+   "number": 38175,
+   "title": "[RFC]: Support ViT Full CUDA Graph (Tracker)",
+   "url": "https://github.com/vllm-project/vllm/issues/38175",
+   "difficulty": "moderate",
+   "fit": 3,
+   "why_you": "This is a tracker: each PR adds encoder CUDA-graph capture for one vision model, so the scope is small and follows a pattern. It teaches the static-shape and padding constraints behind CUDA graphs, which also appear in continuous batching.",
+   "first_steps": [
+    "Read the tracker's checklist and the open per-model PRs (#67124, #69223, #63374) to see which models are already taken",
+    "Pick an unchecked model with no open PR and say so on the tracker before you start",
+    "Copy the pattern from a merged entry on the checklist, then compare eager and graph outputs and encoder latency on one GPU"
+   ],
+   "status": "Open tracker, active today (Nov 22), with 7+ per-model PRs open. Unclaimed models only."
+  }
+ ],
+ "followups": [
+  {
+   "title": "#39428 [torch.compile] E2E correctness testing for fusions",
+   "url": "https://github.com/vllm-project/vllm/issues/39428",
+   "status": "Still open. Three open PRs reference it (#43610, #51934, #54531), none merged. Last activity Sep 1."
+  },
+  {
+   "title": "#38246 Better FlashInfer compilation logging",
+   "url": "https://github.com/vllm-project/vllm/issues/38246",
+   "status": "Still open. One open PR references it (#50762, from Aug). Last activity Sep 1."
+  }
+ ],
+ "news": [
+  {
+   "title": "Data processing incidents on inference providers",
+   "url": "https://openrouter.ai/blog/announcements/data-processing-incidents-on-inference-providers/",
+   "source": "OpenRouter",
+   "tag": "market",
+   "summary": "After researcher findings, Together disclosed prompt leakage on serverless requests from June–July 2026. Novita and Phala also published incident notices. OpenRouter removed 125 endpoints from Zero Data Retention eligibility. Data-handling guarantees are becoming a selection criterion for inference providers, not just $/token. Together's own disclosure: https://www.together.ai/blog/security-event-prompt-leakage-for-requests-in-june-and-july-of-2026"
+  },
+  {
+   "title": "Cerebras launches disaggregated inference",
+   "url": "https://www.cerebras.ai/blog/cerebras-launches-disaggregated-inference",
+   "source": "Cerebras",
+   "tag": "hardware",
+   "summary": "Prefill runs on AMD Instinct GPUs and decode runs on CS-3 systems with on-chip SRAM. In production this gives **5×** throughput per megawatt over CS-3-only, with no loss in token speed. Prefill/decode disaggregation is now crossing vendors, not just splitting GPU pools."
+  },
+  {
+   "title": "Last year we built megakernels. This year we deleted them: The road to Together Compiler",
+   "url": "https://www.together.ai/blog/road-to-together-compiler",
+   "source": "Together AI blog",
+   "tag": "software",
+   "summary": "Together Compiler uses AI agents to rewrite and fuse every kernel in the forward pass. On B200 it beats their hand-written megakernel by 28% (2,118 vs 1,649 tok/s on Llama 3.2 1B). Combined with the next item, agent-written kernels are becoming a serious approach."
+  },
+  {
+   "title": "Anthropic says Claude Mythos cut AMD GPU onboarding software work to around three days",
+   "url": "https://www.tomshardware.com/tech-industry/artificial-intelligence/anthropic-says-claude-mythos-slashed-software-work-to-onboard-amd-gpus-from-up-to-12-months-to-around-three-days-writing-almost-100-percent-of-kernels-autonomously-chips-away-at-nvidias-cuda-moat",
+   "source": "Tom's Hardware",
+   "tag": "jobs",
+   "summary": "The headline claim: bringing up a model on AMD GPUs went from up to 12 months of software work to about three days, with almost all kernels written by the model. If that holds, the scarce skill shifts from writing kernels to specifying, validating and profiling them, which is what the PR descriptions above already show."
+  },
+  {
+   "title": "NVIDIA Vera Rubin NVL72 leads agentic inference on MLPerf Endpoints v1.0",
+   "url": "https://developer.nvidia.com/blog/nvidia-vera-rubin-nvl72-leads-agentic-inference-performance-on-mlperf-endpoints-v1-0/",
+   "source": "NVIDIA Technical Blog",
+   "tag": "hardware",
+   "summary": "MLPerf's endpoint-style benchmark targets agentic workloads: long multi-turn histories with a mix of reasoning and tool calls. The benchmark is moving toward the prefix-cache-heavy serving that vLLM and Together are both tuning for."
+  },
+  {
+   "title": "US SEC's Nvidia probe is examining potential accounting issues",
+   "url": "https://www.marketscreener.com/news/us-sec-s-nvidia-probe-is-examining-potential-accounting-issues-sources-say-ce785ed3dd8ff627",
+   "source": "MarketScreener (HN 304 pts)",
+   "tag": "market",
+   "summary": "Nvidia's leadership crisis continued this week: the board said it won't reinstate Huang, and an SEC probe was reported. Possible inference effect: customers have more reason to qualify AMD and other non-NVIDIA backends, which is where much of vLLM's merge volume already is."
+  }
+ ],
+ "releases": [
+  {
+   "repo": "vllm-project/vllm",
+   "tag": "v0.34.0",
+   "url": "https://github.com/vllm-project/vllm/releases/tag/v0.34.0",
+   "summary": "Extensible KV cache on by default (MiniMax-M3 on H200: 433k→672k tokens; decode latency +6–18% on some models at c128). Default `--block-size` changes 16→64 and `gpu_memory_utilization` defaults to 1.0. Model Runner V1 is removed. `--max-num-inflight-kv-loads` scheduling drops from 47.2 ms to 5.4 ms."
+  }
+ ],
+ "papers": [
+  {
+   "title": "Storing the Gemma 4 K=V Cache Once: Exact Global-KV Memory Savings in a Paged Serving Engine with Unchanged Attention Kernels",
+   "url": "https://arxiv.org/abs/2611.23035v2",
+   "authors": "Kushagra Bainsla",
+   "claim": "In Gemma 4 31B's global attention layers, V is the normalized key projection and K is V scaled by a fixed weight, with RoPE on a quarter of the dims. So the paged cache can store one tensor instead of two, with exact results and unchanged attention kernels.",
+   "why_it_matters": "A KV-cache layout change in a paged engine that doesn't touch the kernels. That's exactly the layer `tiny-vllm` owns.",
+   "signal": "New on arXiv this week (v2), single author",
+   "reproduce": "maybe",
+   "reproduce_note": "The block-manager change is small, but a 31B model needs a large GPU. Try the idea on a smaller Gemma 4 variant if one shares the K=V design."
+  },
+  {
+   "title": "FrontierReplay: Split-Free Exact Prefix Caching for Hybrid Language Models",
+   "url": "https://arxiv.org/abs/2611.26020v1",
+   "authors": "Zekun Wang, Yizhuo Wang",
+   "claim": "Recurrent layers in hybrid models update state in place, so a prefix can only be reused at saved checkpoints. Saving on a coarse grid wastes reusable prefix, and fine-grained exact caches have to split the prefill. FrontierReplay provides exact prefix reuse without splitting.",
+   "why_it_matters": "Prefix caching for hybrid (attention + Mamba/GDN) models is unsolved in production. The vLLM 'export prefill checkpoints' PRs this week (KDA, GDN, ShortConv) attack the same problem.",
+   "signal": "7 merged vLLM PRs this week export prefill checkpoints for the same problem",
+   "reproduce": "maybe",
+   "reproduce_note": "Feasible on one GPU with a small hybrid model if code is released."
+  },
+  {
+   "title": "AscMLA: Unlocking FP4 Efficiency for Long-Context MLA Decoding through Asymmetric Scaling",
+   "url": "https://arxiv.org/abs/2611.26106v1",
+   "authors": "Zechun Zhou, Zhiyong Zheng, Xiaomin Zhang et al.",
+   "claim": "FP4 KV cache for multi-head latent attention needs block scaling, and K and V have different scaling needs. AscMLA reconciles them with asymmetric scaling for long-context decode.",
+   "why_it_matters": "KV bytes dominate long-context decode (see last week's question). FP4 KV for MLA is where DeepSeek-style serving is heading.",
+   "signal": "New on arXiv this week",
+   "reproduce": "no",
+   "reproduce_note": "Needs FP4 tensor-core hardware (Blackwell) to see the speedup. The quantization error study alone could run on a Mac."
+  },
+  {
+   "title": "Tideway: Phase-Aware Tiered Memory Management for MoE Inference on Consumer Devices",
+   "url": "https://arxiv.org/abs/2611.14848",
+   "authors": "Duke University team",
+   "claim": "Manages MoE expert weights across tiered memory on consumer PCs, with a different strategy for the prefill and decode phases.",
+   "why_it_matters": "Expert offloading is the main way to run large MoE models locally. Pairs well with HF's '180B parameters in 32GB of RAM' expert-streaming post this week.",
+   "signal": "67 HF upvotes",
+   "reproduce": "yes",
+   "reproduce_note": "Built for consumer hardware. A Mac with unified memory is a reasonable testbed for the phase-aware idea."
+  }
+ ],
+ "videos": [
+  {
+   "title": "Lecture 123: Larger Fusions and Consistent RL: Recent Work in FlashInfer on Blackwell and Rubin",
+   "url": "https://www.youtube.com/watch?v=YoaSiClZtuQ",
+   "video_id": "YoaSiClZtuQ",
+   "channel": "GPU MODE",
+   "kind": "lecture",
+   "why": "Covers FlashInfer's larger fusions, the same library behind contribution pick #40544 and the GDN kernel in #69065."
+  },
+  {
+   "title": "Apple's New Chiplet Design",
+   "url": "https://www.youtube.com/watch?v=P3ZaQEhnxvg",
+   "video_id": "P3ZaQEhnxvg",
+   "channel": "SemiAnalysis",
+   "kind": "breakdown",
+   "why": "Hardware context for the Apple silicon you run MLX on: packaging decisions are what set memory bandwidth."
+  }
+ ],
+ "jobs": {
+  "summary": "Few inference-specific roles in November's HN hiring thread. The clearest one: Albs Labs (Freiburg), which treats model architecture, inference and runtime as one system. Outside HN, Inferact (the vLLM company) lists kernel and inference MTS roles at $200K–$400K, and Luminal (YC) lists a cloud inference engineer role at $150K–$350K. Both ask for CUDA and real serving-engine experience.",
+  "skills": [
+   {
+    "name": "CUDA/Triton kernels",
+    "note": "Inferact's kernel role is about writing kernels and low-level optimizations for vLLM, on more than one kind of accelerator."
+   },
+   {
+    "name": "vLLM / SGLang / TensorRT-LLM internals",
+    "note": "Named directly in Luminal's posting. Upstream vLLM contributions are called out by Inferact."
+   },
+   {
+    "name": "ROCm / AMD",
+    "note": "A large share of this week's merged vLLM perf PRs are ROCm. Multi-vendor experience is in demand."
+   },
+   {
+    "name": "Benchmarking discipline",
+    "note": "Every PR featured above reports a correctness contract, a microbenchmark and E2E TPOT. That's the hiring bar to copy."
+   }
+  ],
+  "postings": [
+   {
+    "company": "Albs Labs",
+    "role": "Member of Technical Staff (inference/runtime)",
+    "url": "https://news.ycombinator.com/item?id=50340560"
+   },
+   {
+    "company": "Luminal",
+    "role": "Cloud Inference Engineer",
+    "url": "https://www.ycombinator.com/companies/luminal/jobs/J87U2SS-cloud-inference-engineer"
+   },
+   {
+    "company": "Inferact",
+    "role": "Member of Technical Staff, Kernel Engineering",
+    "url": "https://startup.jobs/member-of-technical-staff-kernel-engineering-inferact-8115126"
+   }
+  ]
+ },
+ "question": {
+  "prompt": "vLLM v0.34 changed the default KV block size from 16 to 64 tokens. Take a model with 32 layers, 8 KV heads, head dim 128 and a BF16 KV cache, a 40 GiB KV budget, and 256 concurrent requests whose lengths are effectively random within a block. How much memory is lost to partially filled last blocks at block size 16 vs 64, as a share of the budget? Why accept the bigger number?",
+  "hint": "Bytes per token = 2 (K,V) × layers × KV heads × head dim × 2 bytes. With uniformly random lengths, the last block holds on average (B−1)/2 empty slots.",
+  "answer": "KV per token = 2 × 32 × 8 × 128 × 2 B = 131,072 B = 128 KiB. The 40 GiB budget holds 327,680 tokens.\n\nBlock 16: 7.5 empty slots on average × 256 requests = 1,920 tokens ≈ 240 MiB, **0.59%** of the budget.\nBlock 64: 31.5 empty slots on average × 256 = 8,064 tokens ≈ 1,008 MiB, **2.46%** of the budget.\n\nThe move costs about 6,144 tokens (~1.9% of capacity). In exchange, block tables are 4× shorter, so the scheduler and kernels read less metadata per step. Each block is a contiguous 8 MiB instead of 2 MiB, which gives longer coalesced K/V loads. There are also fewer allocator operations per token. With the extensible cache adding ~55% capacity in the release's MiniMax-M3 example, a couple of percent of fragmentation is cheap."
+ },
+ "last_answer": {
+  "prompt": "A 70B dense model with FP8 weights (70 GB) runs on one H200 (141 GB HBM, 4.8 TB/s). It has 80 layers, 8 KV heads (GQA), head dim 128, and an FP8 KV cache. Every request has a 32K-token context. Assuming decode is purely memory-bandwidth bound, estimate per-user tokens/s and total tokens/s at batch 1 and at batch 8. Why isn't batch 8 eight times faster?",
+  "answer": "KV per token = 2 × 80 × 8 × 128 × 1 B = 163,840 B (160 KiB). At 32,768 tokens that's 5.37 GB per request.\n\nBatch 1: bytes per step = 70 + 5.37 = 75.4 GB → 75.4e9 / 4.8e12 = 15.7 ms → **~64 tok/s**.\n\nBatch 8: KV = 8 × 5.37 = 42.9 GB, total 112.9 GB (fits in 141 GB) → 23.5 ms per step → **~42.5 tok/s per user, ~340 tok/s total**.\n\nThroughput rises only ~5.3×, not 8×, because weights are read once per step but KV is read per request. At 32K context each request's KV (5.4 GB) is already ~8% of the weights, so by batch 8 the KV reads are ~38% of all traffic. At long context, KV-cache bytes, not weights, become the bandwidth cost, which is why KV quantization, GQA/MLA and prefix sharing matter."
+ }
+}
