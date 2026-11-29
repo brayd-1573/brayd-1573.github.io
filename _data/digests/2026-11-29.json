@@ -1,0 +1,199 @@
+{
+  "issue": 3,
+  "date": "2026-11-29",
+  "window": {"from": "2026-11-22", "to": "2026-11-29"},
+  "headline": "vLLM cuts pipeline-parallel prefill TTFT up to 60% at light load; a Hopper 4-bit KV kernel beats FP8 decode",
+  "tldr": "A quiet week for releases and a busy one for memory traffic. vLLM merged three changes that all move fewer bytes or waste fewer steps: PP admission plus prefill microbatching (−60% TTFT at 31% load), coalesced K loads in the Triton MLA decode kernel (up to 1.71x on H100), and vectorized loads for per-token-head int4/int8/fp8 KV caches (+10–48% serving throughput). The one thing to read is the **4-bit KV decoding on Hopper** paper: it explains why software FP4 decode ran at 10–20% of bandwidth in vLLM and how a TMA producer/consumer kernel gets it to 67–75%.",
+  "stats": [
+    {"value": "400", "label": "vLLM PRs merged"},
+    {"value": "53", "label": "papers scanned"},
+    {"value": "16", "label": "blog posts scanned"}
+  ],
+  "building": null,
+  "prs": [
+    {
+      "number": 68614,
+      "title": "[Core][PP] Admit new requests past idle empty steps, and size prefill microbatches from the backlog",
+      "url": "https://github.com/vllm-project/vllm/pull/68614",
+      "area": "scheduler",
+      "summary": "Two changes for pipeline parallelism with async scheduling (PP > 1 only). **Admission:** empty steps no longer fill the batch queue and hold back newly arrived requests. **Microbatch cap:** the outstanding prefill backlog is split into roughly `pp_size` chunks, so a light prefill load fills every stage instead of crossing them one at a time.",
+      "why_it_matters": "On MiniMax-M2.7 FP8, PP4 on 4×GB200 with 180k-token prompts, mean TTFT at 31% of capacity drops from 5.1 s to 2.06 s, and closed-loop c=2 throughput goes from 0.31 to 0.97 req/s, with saturated throughput unchanged. It's a clean lesson in pipeline bubbles: at low load the problem isn't compute, it's that only one stage has work. Worth comparing with how `tiny-vllm` forms batches.",
+      "read_the_diff": false
+    },
+    {
+      "number": 69029,
+      "title": "[Perf][Kernel] Coalesce K_Buffer loads and co-schedule head blocks in TRITON_MLA",
+      "url": "https://github.com/vllm-project/vllm/pull/69029",
+      "area": "attention",
+      "summary": "In `_fwd_grouped_kernel_stage1` (`vllm/v1/attention/ops/triton_decode_attention.py`), head blocks now go on `grid[0]` so the query-head groups that share MLA's single latent KV head run next to each other and hit L2. `K_Buffer` is loaded as row-major `[BLOCK_N, BLOCK_DMODEL]` tiles for 128-bit coalesced loads.",
+      "why_it_matters": "About a 15-line kernel/launcher diff for **1.06–1.71x on H100**, 1.05–1.47x on A100 and 1.06–1.38x on L40S. Nsight shows L2 hit rate going from 55% to 74%, and the shared-memory bank conflicts disappear. Grid ordering for cache locality and load layout for coalescing are the two knobs you'll reach for in your own Triton attention.",
+      "read_the_diff": true
+    },
+    {
+      "number": 69170,
+      "title": "[Perf][Attention] Vectorize per-token-head KV tile loads in Triton attention",
+      "url": "https://github.com/vllm-project/vllm/pull/69170",
+      "area": "kv-cache",
+      "summary": "The Triton attention kernels read `int4/int8/fp8_per_token_head` KV caches one byte per load. The launcher now works out the widest alignment the compiler can rely on from the real strides and offsets, so at head size 128 K is read 8 bytes at a time and V 4 bytes at a time. The layout, page size and memory use don't change.",
+      "why_it_matters": "+78/−1 lines for +33–41% serving throughput on Qwen3-8B/14B int8 (A100) and +48% on Qwen3-0.6B fp8 (RTX 5060 Ti), with kernel output bit-identical to main. It shows that quantizing the KV cache only pays off if the loads are wide enough to stream the smaller bytes, which is directly relevant to your quantized paths in `tiny-llm`.",
+      "read_the_diff": true
+    }
+  ],
+  "contribute": [
+    {
+      "number": 40004,
+      "title": "[Feature]: Priority scheduling supports preemption of running requests by waiting requests",
+      "url": "https://github.com/vllm-project/vllm/issues/40004",
+      "difficulty": "moderate",
+      "fit": 4,
+      "why_you": "Today, priority scheduling only evicts low-priority running requests when KV memory runs out. A high-priority waiting request can't displace anything once `max_num_seqs` is reached. That's the continuous-batching admission and preemption loop you wrote for `tiny-vllm`, applied to a second trigger.",
+      "first_steps": [
+        "Read the 27-comment thread first. There may be a proposed design or an earlier attempt to build on.",
+        "Open `vllm/v1/core/sched/scheduler.py` and trace the existing priority preemption path in `schedule()` (where running requests are preempted on allocation failure).",
+        "Write a failing test in `tests/v1/core/test_scheduler.py`: `max_num_seqs=2`, two low-priority requests running, one high-priority request arrives, and assert it is scheduled next step.",
+        "Decide what to preempt (lowest priority, then latest arrival) and make sure preempted requests requeue with their computed tokens accounted for."
+      ],
+      "status": "No assignee and no open PR found by search. Last activity Nov 3."
+    },
+    {
+      "number": 23957,
+      "title": "[Feature]: Support Phi4Flash model in V1",
+      "url": "https://github.com/vllm-project/vllm/issues/23957",
+      "difficulty": "stretch",
+      "fit": 3,
+      "why_you": "Two parts, both in your wheelhouse: adapt a custom Mamba layer to V1's state management, and port a differential-attention backend. You've written attention variants from scratch, and this teaches V1's hybrid KV/state manager, which is where much of this week's core work is happening (see #69626).",
+      "first_steps": [
+        "Check the latest comments to confirm the model is still wanted and nobody has a draft.",
+        "Read `MambaMixer2` and `ShortConv` in `vllm/model_executor/layers/` as the reference ports the issue names.",
+        "Read `docs/design/hybrid_kv_cache_manager.md` to see how V1 allocates Mamba state next to the KV cache.",
+        "Get the HF reference model running on a few-layer config so you have outputs to compare against."
+      ],
+      "status": "No assignee and no open PR found by search. Last activity Nov 10."
+    }
+  ],
+  "followups": [
+    {"title": "#40544 Integrate fused kMoEFinalizeARResidualRMSNorm from FlashInfer", "url": "https://github.com/vllm-project/vllm/issues/40544", "status": "Still open, no assignee. Last activity Sep 1."},
+    {"title": "#38175 [RFC] Support ViT Full CUDA Graph (Tracker)", "url": "https://github.com/vllm-project/vllm/issues/38175", "status": "Still open and active (updated Nov 29)."}
+  ],
+  "news": [
+    {
+      "title": "Nvidia board reinstates Jensen Huang as CEO",
+      "url": "https://nvidianews.nvidia.com/news/nvidia-board-reinstates-jensen-huang-as-president-ceo-and-board-director",
+      "source": "NVIDIA Newsroom",
+      "tag": "market",
+      "summary": "The board brought Huang back as president, CEO and director. The story topped HN at 2,864 points, and critics, including S&P per Reuters, questioned the board's independence. It matters for inference because NVIDIA's roadmap and pricing set the cost floor for nearly every serving stack."
+    },
+    {
+      "title": "Together AI introduces preemptible compute at half price",
+      "url": "https://www.together.ai/blog/introducing-preemptible-compute-the-same-compute-half-the-price",
+      "source": "Together AI",
+      "tag": "startups",
+      "summary": "Together GPU Clusters now sell the same capacity at a flat 50% of the on-demand rate, with a five-minute drain window. Batch and offline inference that can checkpoint or drain fits well, and it's another sign that GPU-hour prices are getting tiered."
+    },
+    {
+      "title": "Skip the DRAM tier: MoRI UMBP runs the agentic KV cache on NVMe",
+      "url": "https://vllm.ai/blog/2026-11-23-skip-the-dram-tier",
+      "source": "vLLM blog",
+      "tag": "software",
+      "summary": "On AMD MI355X, a MoRI UMBP KV pool on NVMe matched a same-size DRAM pool within 1% for Kimi-K3 on vLLM. Drives that hold a day of agent KV cost less than DRAM that holds 31 minutes. KV offload tiers keep getting deeper, and the related UMBP PRs (#67943, #67944) merged this week."
+    },
+    {
+      "title": "How to optimize NVFP4 attention on RTX Blackwell through register recycling",
+      "url": "https://developer.nvidia.com/blog/how-to-optimize-nvfp4-attention-on-nvidia-rtx-blackwell-through-register-recycling/",
+      "source": "NVIDIA Technical Blog",
+      "tag": "hardware",
+      "summary": "A kernel-level walkthrough of NVFP4 attention on consumer Blackwell, motivated by long-sequence world-model serving. Read it alongside the 4-bit KV paper below: the same 4-bit decode-cost problem, approached with and without FP4 hardware."
+    },
+    {
+      "title": "AMD-specific fork of llama.cpp",
+      "url": "https://devnull.land/amd-specific-llama-cpp",
+      "source": "Hacker News",
+      "tag": "open-source",
+      "summary": "446 points and 110 comments. Hugging Face also launched a llama.cpp benchmark dashboard for AMD Ryzen and Radeon this week, so local inference on AMD is getting more attention."
+    }
+  ],
+  "releases": [],
+  "papers": [
+    {
+      "title": "Fast 4-bit KV-Cache Decoding on Hopper GPUs: Why Existing Kernels Are Slow and How to Fix Them",
+      "url": "https://arxiv.org/abs/2611.30027v1",
+      "authors": "Jian Zhang",
+      "claim": "On H200, vLLM's NVFP4 KV path reaches only 10–20% of memory bandwidth and can be 1.7x slower than FP8, because software 4-bit decode overruns Hopper's instruction-issue budget per byte and serializes load, decode and MMA. A kernel that overlaps a TMA producer warp with two compute warpgroups and lays out the cache at write time so decoded values feed tensor cores from registers reaches **67–75% of peak** and is 1.12–1.64x faster per decode step than FlashInfer FP8 in vLLM (Llama-3.1-8B, batch ≥ 8), while holding 1.63x the tokens.",
+      "why_it_matters": "A full roofline case study: same bytes-moved argument as this week's question, plus an explanation of why the instruction issue rate, not bandwidth, was the real bound. It also traces Qwen2-family FP8 KV collapse to a layer-0 key bias.",
+      "signal": "Code released (github.com/thomaszhang2661/kv4-hopper); 31 pages",
+      "reproduce": "maybe",
+      "reproduce_note": "Needs a Hopper GPU (H100/H200) for a weekend rental. The accuracy findings can be checked on smaller GPUs."
+    },
+    {
+      "title": "Exact on Paper: Which LLM Serving Shortcuts Flip Graded Answers, Measured Against the Noise of Reordering the Same Requests",
+      "url": "https://arxiv.org/abs/2611.29663v1",
+      "authors": "Sharven Rane",
+      "claim": "Serving a 4B model in vLLM, seven 'exact' features (prefix caching, chunked prefill, speculative decoding, …) flip 1.47–1.78% of 3,380 graded requests, about the same as the 1.72% floor from simply reordering requests. FP8 KV flips 3.36%. With batch-invariant kernels, all seven exact features reproduce the reference text exactly, while FP8 KV still flips 3.91%.",
+      "why_it_matters": "This is how to tell real numerical regressions from batching noise when you test your own engine. Compare against a scheduling floor measured over at least three replicas, or use batch-invariant kernels.",
+      "signal": "arXiv this week; directly about vLLM",
+      "reproduce": "yes",
+      "reproduce_note": "A 4B model and five benchmarks fit on one consumer GPU over a weekend."
+    },
+    {
+      "title": "Stable Gated DeltaNet-2: Understanding and Mitigating Recurrent State Instability",
+      "url": "https://arxiv.org/abs/2611.34051",
+      "authors": "MemTensor team",
+      "claim": "Gated DeltaNet-2 adds channel-wise control over erasure and writing to the recurrent state, which improves in-context retrieval, but it suffers from training failures. The paper analyzes the state instability and proposes a fix.",
+      "why_it_matters": "GDN layers are now in production models: this week alone vLLM merged a fused GDN MTP verify kernel (#70253), prefill-checkpoint trimming (#69401) and a fused conv1d prefill kernel (#69135). Knowing how the recurrent state behaves helps when you serve these hybrids.",
+      "signal": "138 HF upvotes",
+      "reproduce": "no",
+      "reproduce_note": "Training-stability work at pretraining scale."
+    },
+    {
+      "title": "DFly2: Turbocharging Long-Context Speculative Decoding by Sharing the Target's Sparsity",
+      "url": "https://arxiv.org/abs/2611.34776v1",
+      "authors": "Hong Liu, Rui Cen, Junhan Shi et al.",
+      "claim": "Natively sparse-attention models such as DeepSeek-V4 and Hy4 increasingly run speculative decoding, but their drafters don't take advantage of that sparsity. DFly2 has the drafter reuse the target model's sparsity for long-context drafting.",
+      "why_it_matters": "At long context, the drafter's dense attention can dominate a speculative step. Sharing the target's selection is a cheap idea worth knowing as sparse-attention models spread.",
+      "signal": "arXiv this week",
+      "reproduce": "no",
+      "reproduce_note": "Needs a large sparse-attention target model."
+    }
+  ],
+  "videos": [
+    {
+      "title": "Lecture 124: Helion High-Level Kernel Programming Meets Agents and Megakernels",
+      "url": "https://www.youtube.com/watch?v=5WoxAhvhJuU",
+      "video_id": "5WoxAhvhJuU",
+      "channel": "GPU MODE",
+      "kind": "lecture",
+      "why": "Helion sits above Triton in PyTorch's kernel stack. The lecture covers agent-written kernels and megakernels, the same themes as the vLLM Singapore meetup recap on the PyTorch blog this week."
+    },
+    {
+      "title": "NVIDIA and Together AI: Faster, More Cost-Efficient AI Inference For Every Workload",
+      "url": "https://www.youtube.com/watch?v=NCMnH_Uxby8",
+      "video_id": "NCMnH_Uxby8",
+      "channel": "NVIDIADeveloper",
+      "kind": "talk",
+      "why": "A provider-side view of serving economics, released the same week Together launched half-price preemptible capacity."
+    }
+  ],
+  "jobs": {
+    "summary": "This month's HN Who's Hiring thread is mostly applied-AI and agent roles, with few pure inference-engine openings. Inference postings elsewhere keep asking for the same mix: production serving on vLLM/SGLang/TensorRT-LLM plus hands-on GPU kernel work.",
+    "skills": [
+      {"name": "vLLM / SGLang internals", "note": "Prefill/decode tuning, continuous batching and KV-cache management are named in the listings."},
+      {"name": "CUDA / Triton / ROCm kernels", "note": "Asked for directly. This week's merged PRs are mostly kernel-level perf work, AMD included."},
+      {"name": "Multi-backend serving", "note": "Listings name TensorRT-LLM and Triton Inference Server alongside vLLM."},
+      {"name": "Architecture + runtime co-design", "note": "Albs Labs describes treating model architecture, inference and runtime as one system."}
+    ],
+    "postings": [
+      {"company": "Albs Labs", "role": "Member of Technical Staff (Freiburg, onsite)", "url": "https://news.ycombinator.com/item?id=50340560"},
+      {"company": "Vivral", "role": "ML / Systems (GPU) Engineer, part-time (Gainesville, UF students)", "url": "https://news.ycombinator.com/item?id=50344410"},
+      {"company": "Unnamed (via WeAreDevelopers)", "role": "AI Inference Engineer (San Jose)", "url": "https://www.wearedevelopers.com/en/jobs/ext/6591019/ai-inference-engineer"}
+    ]
+  },
+  "question": {
+    "prompt": "Llama-3.1-8B (32 layers, 8 KV heads, head dim 128, BF16 weights ≈ 16.06 GB) decodes a batch of 64 requests, each at 8,192 tokens of context, on an H200 (4.8 TB/s). Treat a decode step as purely memory-bound: read all weights once plus every request's KV cache. What's the minimum step time with an FP8 KV cache vs an NVFP4 KV cache (4-bit values plus one FP8 scale per 16 elements)? And if the FP8 kernel runs at 70% of peak bandwidth, what fraction of peak must the 4-bit kernel reach just to break even?",
+    "hint": "KV bytes per token = 2 (K,V) × layers × KV heads × head dim × bytes per element. NVFP4 costs 4 + 8/16 = 4.5 bits per element. Break-even: bytes₄ / (x · BW) = bytes₈ / (0.7 · BW).",
+    "answer": "FP8 KV per token = 2 × 32 × 8 × 128 × 1 B = 65,536 B. Per request: 8,192 × 65,536 B = 512 MiB. Batch of 64: 34.36 GB.\nNVFP4: 34.36 × 4.5/8 = 19.33 GB.\n\nFP8 step: (16.06 + 34.36) GB / 4.8 TB/s = 50.42 / 4.8 ≈ **10.5 ms**.\nNVFP4 step: (16.06 + 19.33) / 4.8 = 35.39 / 4.8 ≈ **7.37 ms**, a 1.42x ceiling (not 2x, because weights don't shrink and the scales cost 0.5 bit).\n\nBreak-even: x = 0.7 × 35.39 / 50.42 ≈ **0.49**. The 4-bit kernel must hit about 49% of peak bandwidth to tie an FP8 kernel at 70%. The paper above measured vLLM's existing NVFP4 path at 10–20%, which is why it lost to FP8, and its new kernel at 67–75%, which is why it wins."
+  },
+  "last_answer": {
+    "prompt": "vLLM v0.34 changed the default KV block size from 16 to 64 tokens. Take a model with 32 layers, 8 KV heads, head dim 128 and a BF16 KV cache, a 40 GiB KV budget, and 256 concurrent requests whose lengths are effectively random within a block. How much memory is lost to partially filled last blocks at block size 16 vs 64, as a share of the budget? Why accept the bigger number?",
+    "answer": "KV per token = 2 × 32 × 8 × 128 × 2 B = 131,072 B = 128 KiB. The 40 GiB budget holds 327,680 tokens.\n\nBlock 16: 7.5 empty slots on average × 256 requests = 1,920 tokens ≈ 240 MiB, **0.59%** of the budget.\nBlock 64: 31.5 empty slots on average × 256 = 8,064 tokens ≈ 1,008 MiB, **2.46%** of the budget.\n\nThe move costs about 6,144 tokens (~1.9% of capacity). In exchange, block tables are 4× shorter, so the scheduler and kernels read less metadata per step. Each block is a contiguous 8 MiB instead of 2 MiB, which gives longer coalesced K/V loads. There are also fewer allocator operations per token. With the extensible cache adding ~55% capacity in the release's MiniMax-M3 example, a couple of percent of fragmentation is cheap."
+  }
+}
