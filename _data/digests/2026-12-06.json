@@ -1,0 +1,233 @@
+{
+ "issue": 4,
+ "date": "2026-12-06",
+ "window": {
+  "from": "2026-11-29",
+  "to": "2026-12-06"
+ },
+ "headline": "Qwen4-35B-A3B lands on vLLM day 0: NVFP4 KV cache fits 1M tokens in 8 GiB, 514 tok/s on one B300",
+ "tldr": "The week's theme is shrinking what decode has to read: Qwen4 ships a 3:1 Gated DeltaNet/sparse-attention hybrid trained for an NVFP4 KV cache, and SealKV (Tri Dao co-author) reports 3.44x decode throughput at 2-bit KV on 64K context. In vLLM, the MRv2 KV-cache sizing warmup now accounts for per-sequence state in hybrid models. One thing to read: the [Qwen4 day-0 post](https://vllm.ai/blog/2026-12-04-qwen4-35b-a3b); it touches nearly every system you've built (KV cache, sparse attention, spec decode, CUDA graphs).",
+ "stats": [
+  {
+   "value": "400",
+   "label": "vLLM PRs merged"
+  },
+  {
+   "value": "65",
+   "label": "papers scanned"
+  },
+  {
+   "value": "5",
+   "label": "vLLM blog posts"
+  }
+ ],
+ "building": null,
+ "prs": [
+  {
+   "number": 69927,
+   "title": "Measure a step of many short prompts when sizing the extensible KV cache",
+   "url": "https://github.com/vllm-project/vllm/pull/69927",
+   "area": "kv-cache",
+   "summary": "The Model Runner V2 sizing warmup (`vllm/v1/worker/gpu/warmup.py`) used to profile one mixed step with the *fewest* prompts: long prefills packed to `max_model_len`. It now runs a second measured step with `spread_prefills=True`: as many one-token prompts as the scheduler would admit (minus draft slots), with leftover tokens filling the first ones via a new `_pack_prefill_lens` helper.",
+   "why_it_matters": "Peak memory depends on batch *shape*, not just token count. For linear attention / SSM layers, per-sequence state peaks with a prompt in every slot, so profiling only long prompts under-reserves and the KV cache gets oversized. Exactly the kind of thing that bites when you size a paged cache from a profiling run in `tiny-vllm`.",
+   "read_the_diff": true
+  },
+  {
+   "number": 69422,
+   "title": "Gemma4: run attention and FFN only for logit rows in the last KV-producing layer",
+   "url": "https://github.com/vllm-project/vllm/pull/69422",
+   "area": "attention",
+   "summary": "Gemma4 shares KV across its later layers, and vLLM's fast-prefill path already skips non-logit rows in the consumer layers. This PR pushes the cut one layer earlier: the last KV-producing layer now writes K/V for the whole prompt (`forward_kv_only` → `unified_kv_cache_update`) but runs attention and the FFN only for rows that produce logits, reusing the reader layer's metadata. Adds a 188-line e2e test.",
+   "why_it_matters": "During prefill only the last token of each prompt needs logits; anything after the last KV write can skip the other rows entirely. It's a clean example of separating \"populate the cache\" from \"compute outputs\", the same split you make between prefill and decode.",
+   "read_the_diff": false
+  },
+  {
+   "number": 69125,
+   "title": "Enable ShardQ for Hopper native sparse FA3",
+   "url": "https://github.com/vllm-project/vllm/pull/69125",
+   "area": "attention",
+   "summary": "ShardQ is the prefill-heavy mode where each rank attends for its slice of tokens with all heads, and all-to-alls move queries and outputs between layouts. This 14-line change turns it on for the FlashAttention sparse MLA backend (`supports_shardq = True`) by accepting the concatenated absorbed query and splitting it at `kv_lora_rank` into `q_nope`/`q_rope`.",
+   "why_it_matters": "A small diff that shows how MLA's absorbed query is laid out (latent part then RoPE part) and how a backend opts into a parallelism layout. A good 15-minute read before touching any MLA backend.",
+   "read_the_diff": true
+  }
+ ],
+ "contribute": [
+  {
+   "number": 39428,
+   "title": "[torch.compile] E2E correctness testing for fusions",
+   "url": "https://github.com/vllm-project/vllm/issues/39428",
+   "difficulty": "moderate",
+   "fit": 4,
+   "why_you": "An umbrella issue: the existing `tests/compile/fusions_e2e` tests check that fusion passes *fire* but not that outputs stay correct. The proposal is to run a few layers of a model and compare against a baseline vLLM config and Hugging Face. It's mostly Python and testing, and a good way to learn how vLLM's compile passes fit together before writing one.",
+   "first_steps": [
+    "Read `tests/compile/fusions_e2e` to see which fusion configs are covered today.",
+    "Skim the open PRs that reference the issue (#43610 general harness, #51934 QK-norm+RoPE, #54531 RMSNorm/SiluMul+FP8 quant) and pick a fusion none of them covers.",
+    "Repro the layer-truncation idea with `--hf-overrides.num_hidden_layers` on a small model; the issue notes weight loading breaks for models like DeepSeek.",
+    "Comment on the issue naming the fusion you'll take, to avoid overlapping the open PRs."
+   ],
+   "status": "Partly claimed: three open PRs cover specific fusions (latest #54531, Aug 31); umbrella still open, last activity Sep 1"
+  },
+  {
+   "number": 40544,
+   "title": "Integrate fused kMoEFinalizeARResidualRMSNorm from FlashInfer",
+   "url": "https://github.com/vllm-project/vllm/issues/40544",
+   "difficulty": "stretch",
+   "fit": 3,
+   "why_you": "A torch.compile fusion pass: MoE finalize + residual add + all-reduce + RMSNorm in one FlashInfer kernel. You've written RMSNorm and MoE matmuls in `tiny-llm`, so the math is familiar; the new skill is vLLM's pattern-matching compile passes. Needs multi-GPU (TP) to test end to end.",
+   "first_steps": [
+    "Read FlashInfer PR [#2982](https://github.com/flashinfer-ai/flashinfer/pull/2982) for the kernel's signature and constraints (FlashInfer ≥ 0.6.8).",
+    "Find the existing AllReduce + RMSNorm fusion pass under `vllm/compilation/` and its tests in `tests/compile/`; the new pass will mirror it.",
+    "Check where `moe_finalize` lives inside the wrapped `fused_moe` op; the issue notes it may need to be pulled out before the pattern can match.",
+    "Comment on the issue with a short plan before coding, since it touches compile passes maintainers care about."
+   ],
+   "status": "Unclaimed: no assignee, no open PR referencing it; last activity Sep 1"
+  }
+ ],
+ "followups": [
+  {
+   "title": "#40004 Priority scheduling: waiting requests preempting running ones",
+   "url": "https://github.com/vllm-project/vllm/issues/40004",
+   "status": "Still open; several open PRs reference it, most recently #65282 (opened Nov 3)"
+  },
+  {
+   "title": "#23957 Support Phi4Flash model in V1",
+   "url": "https://github.com/vllm-project/vllm/issues/23957",
+   "status": "Still open; open PR #44963 references it (opened Jun 9)"
+  }
+ ],
+ "news": [
+  {
+   "title": "Qwen4-35B-A3B on vLLM: Day-0 Support",
+   "url": "https://vllm.ai/blog/2026-12-04-qwen4-35b-a3b",
+   "source": "vLLM blog",
+   "tag": "open-source",
+   "summary": "40 layers as 3 Gated DeltaNet : 1 sparse-attention (QSA), so only 10 layers keep KV. With an NVFP4 KV cache, 1M tokens of context take **8 GiB** vs 80 GiB for 40 BF16 full-attention layers. A 20B N-gram embedding table lives in pinned host memory and is gathered on a side stream. MTP accepts 2.25 tokens/step; **514 tok/s, 1.91 ms TPOT** at concurrency 1 on one B300. Also: top-k/top-p masking had used at most 4 of 148 SMs until it was split across SMs."
+  },
+  {
+   "title": "Suffix Decoding on the GPU in Model Runner V2",
+   "url": "https://vllm.ai/blog/2026-11-30-suffix-decoding-mrv2",
+   "source": "vLLM blog",
+   "tag": "software",
+   "summary": "Draft-model-free speculation shipped in vLLM v0.34.0: a hash-indexed corpus of past responses, frequency voting, no host sync and adaptive verification, all on the GPU. Worth reading next to your continuous-batching scheduler: the post covers the architecture and trade-offs."
+  },
+  {
+   "title": "TorchTLX brings TLX kernels into TorchInductor",
+   "url": "https://pytorch.org/blog/torchtlx/",
+   "source": "PyTorch blog",
+   "tag": "software",
+   "summary": "Architecture-specific TLX kernels and richer fusion in TorchInductor across Hopper/Blackwell and AMD MI300X/MI350X/MI450X. Another sign that Triton-level DSLs with hardware-specific escape hatches are becoming the default way kernels reach PyTorch users."
+  },
+  {
+   "title": "Hetzner launches an Inference API",
+   "url": "https://www.hetzner.com/ai/inference-api/",
+   "source": "Hacker News (563 points)",
+   "tag": "market",
+   "summary": "A budget European cloud entering hosted model inference. It drew one of the week's biggest HN threads ([discussion](https://news.ycombinator.com/item?id=50712416)), a sign that inference is becoming a commodity line item for general-purpose clouds."
+  },
+  {
+   "title": "Nvidia delays quarterly report over material weaknesses in internal controls",
+   "url": "https://www.wsj.com/finance/regulation/nvidia-delays-quarterly-report-due-to-material-weaknesses-in-internal-controls-4543b645",
+   "source": "WSJ",
+   "tag": "market",
+   "summary": "Follows last month's SEC accounting probe and board turmoil. It matters for inference because Nvidia's guidance sets the capex mood for GPU buyers, and with it hiring at GPU clouds."
+  },
+  {
+   "title": "Nvdriver: clean-room, open-source Rust Linux kernel driver for Nvidia GPUs",
+   "url": "https://github.com/QuixiAI/nvdriver",
+   "source": "Hacker News (952 points)",
+   "tag": "open-source",
+   "summary": "The week's top GPU thread on HN ([discussion](https://news.ycombinator.com/item?id=50698903)). Early-stage, but a useful read if you want to understand what sits below the CUDA driver API."
+  }
+ ],
+ "releases": [],
+ "papers": [
+  {
+   "title": "SealKV: Accurate Low-Bit KV Compression for Faster LLM Inference",
+   "url": "https://arxiv.org/abs/2612.02036v1",
+   "authors": "Lijie Yang, Tri Dao, Ravi Netravali et al.",
+   "claim": "Trellis-coded quantization applied to sealed KV blocks, plus subtracting a per-channel offset shared by neighboring tokens (which rotation can't remove). No calibration; effectively lossless at ≥3 bits; **6.6x** KV memory reduction at 2 bits on Qwen3-14B; **2.81x / 3.44x** peak decode throughput at 4 / 2 bits vs BF16 at 64K context, with fused dequant-attention kernels in vLLM.",
+   "why_it_matters": "The offset trick alone lifted three existing quantizers by up to 32 points on GPT-OSS-120B retrieval. If your KV quantization in `tiny-llm` looks fine on one model and breaks on another, this is a likely cause.",
+   "signal": "Tri Dao co-author; kernels integrated into vLLM",
+   "reproduce": "maybe",
+   "reproduce_note": "The offset-subtraction ablation is easy to replicate on a small model with plain int4 KV; the trellis coding and fused kernels are a bigger lift."
+  },
+  {
+   "title": "Strassen-Winograd Matrix Multiplies and Apple Silicon: Two Fast Things That Go Fast Together",
+   "url": "https://arxiv.org/abs/2612.03052v1",
+   "authors": "David G. Andersen",
+   "claim": "Matmul is 84–94% of prefill time for local LLM serving on Apple Silicon. DropKS, a wrapper around system GEMM, uses Strassen-Winograd for matrices ≥ ~2048², folds dequantization into adjacent ops, and \"peels\" the outlier <bos> row. TTFT drops 5.5–12.3% on Llama-3 in mlx-lm, and 8.5–20% on 4/8-bit 8B and 27B models.",
+   "why_it_matters": "It's MLX and M-series, the exact stack you use for `tiny-llm`, and a lesson in rooflines: sub-cubic matmul pays off only because M1–M4 have balanced compute-to-bandwidth ratios.",
+   "signal": "arXiv this week; evaluated in mlx-lm",
+   "reproduce": "yes",
+   "reproduce_note": "One level of Strassen recursion on top of `mx.matmul` for 4096² FP16 is a weekend experiment on any M-series Mac."
+  },
+  {
+   "title": "XPool: A Zero-Redundancy, Near-Zero-Overhead Multi-Tier KV Pool for Sparse-Attention LLM Serving",
+   "url": "https://arxiv.org/abs/2612.05921v1",
+   "authors": "Donghua Jiang, Yuqing Yang, Yangjia Hu et al.",
+   "claim": "Native sparse attention cuts per-step KV reads but still keeps the full KV history, so HBM fills before decode saturates compute. XPool replaces the usual GPU-as-cache, host-backed multi-tier design with a zero-redundancy pool across tiers.",
+   "why_it_matters": "Exactly the regime Qwen4's QSA and DeepSeek sparse MLA create: reads are sparse, capacity is not. Pairs naturally with vLLM's ongoing KV-offload refactors.",
+   "signal": "arXiv this week; topic matches vLLM's KV Offload work this week",
+   "reproduce": "no",
+   "reproduce_note": "Needs a multi-tier serving setup and long-context sparse-attention models."
+  },
+  {
+   "title": "Local Affine Quantization for KV Caches: From Shared Ranges to Prediction Error",
+   "url": "https://arxiv.org/abs/2612.03029v1",
+   "authors": "Shrey Shah, Rohith Kukkala",
+   "claim": "Across eight models, local 4-bit KV quantization shows small value penalties but widely varying key sensitivity, traced to persistent channel structure in keys.",
+   "why_it_matters": "An independent finding that lines up with SealKV's offset subtraction: keys, not values, are the fragile half of a quantized KV cache.",
+   "signal": "arXiv this week; corroborates SealKV",
+   "reproduce": "yes",
+   "reproduce_note": "Per-channel key statistics plus a 4-bit KV ablation fit on a Mac with a 1–3B model."
+  }
+ ],
+ "videos": [],
+ "jobs": {
+  "summary": "Kernel-heavy inference roles dominate this week's openings: Inferact is hiring kernel engineers for vLLM (including an AMD-focused role), and NVIDIA wants inference engineers who can read PTX/SASS and contribute upstream to vLLM and SGLang. The December HN *Who is hiring* thread is mostly applied AI and agent roles, with few serving-systems roles. Posting dates on the aggregator pages couldn't be verified, so confirm on the employer site.",
+  "skills": [
+   {
+    "name": "CUDA / Triton / HIP kernels",
+    "note": "Asked for by name in Inferact and NVIDIA postings; CUTLASS and CK come up too."
+   },
+   {
+    "name": "Reading PTX/SASS",
+    "note": "An NVIDIA listing makes this explicit: profiling down to the instruction level, not just writing kernels."
+   },
+   {
+    "name": "AMD / ROCm",
+    "note": "A dedicated Inferact role, and about a quarter of this week's top vLLM PRs were ROCm."
+   },
+   {
+    "name": "Upstream vLLM / SGLang contributions",
+    "note": "Listed directly as job scope at NVIDIA, so merged PRs work as a portfolio."
+   }
+  ],
+  "postings": [
+   {
+    "company": "Inferact",
+    "role": "Member of Technical Staff, AMD GPU Kernel Engineering",
+    "url": "https://jobs.a16z.com/jobs/inferact/1d87c80a-0e58-4745-a51f-8bd48bc73ca8--member-of-technical-staff-amd-gpu-kernel-engineering"
+   },
+   {
+    "company": "NVIDIA",
+    "role": "Senior Inference Engineer, GPU Kernel Optimization",
+    "url": "https://jobs.anitab.org/companies/nvidia/jobs/87705160-senior-inference-engineer-gpu-kernel-optimization"
+   },
+   {
+    "company": "Luminal",
+    "role": "Cloud Inference Engineer",
+    "url": "https://www.ycombinator.com/companies/luminal/jobs/J87U2SS-cloud-inference-engineer"
+   }
+  ]
+ },
+ "question": {
+  "prompt": "Qwen4-35B-A3B keeps KV only in its 10 sparse-attention (QSA) layers: 2 KV heads × head dim 256, stored as NVFP4 (4.5 bits per element including scales). At decode, each query attends only its top 512 blocks of 4 tokens (2,048 tokens). For one request at 1,048,576 tokens of context, how many KV bytes does a decode step read with sparse attention versus dense attention over the full context? Treat the weights as a fixed 3 GB of FP8 reads per step on an 8 TB/s GPU, and ignore the indexer, the DeltaNet state and the N-gram table. What is the step time in each case, and at what batch size do the sparse KV reads match the weight reads?",
+  "hint": "KV elements per token = 2 (K,V) × layers × KV heads × head dim. Bytes = elements × 4.5/8. Step time = (weight bytes + KV bytes) / bandwidth.",
+  "answer": "KV elements per token = 2 × 10 × 2 × 256 = 10,240 → × 0.5625 B = 5,760 B/token.\n\nDense, 1,048,576 tokens: 5,760 × 1,048,576 ≈ **6.04 GB** per step.\nSparse, 2,048 tokens: 5,760 × 2,048 = 11,796,480 B ≈ **11.8 MB** per step (512x less).\n\nStep time, dense: (3 + 6.04) GB / 8 TB/s ≈ **1.13 ms**.\nStep time, sparse: (3 + 0.0118) GB / 8 TB/s ≈ **0.376 ms**, a 3.0x faster step at batch 1.\n\nBreak-even batch: 3 GB / 11.8 MB ≈ **254 requests** before the sparse KV reads cost as much as the weights. With sparse attention, long-context decode stays weight-bound to much larger batches, so the bottleneck moves to KV *capacity* (all 6 GB must still live somewhere). That capacity problem is what XPool and KV offloading address."
+ },
+ "last_answer": {
+  "prompt": "Llama-3.1-8B (32 layers, 8 KV heads, head dim 128, BF16 weights ≈ 16.06 GB) decodes a batch of 64 requests, each at 8,192 tokens of context, on an H200 (4.8 TB/s). Treat a decode step as purely memory-bound: read all weights once plus every request's KV cache. What's the minimum step time with an FP8 KV cache vs an NVFP4 KV cache (4-bit values plus one FP8 scale per 16 elements)? And if the FP8 kernel runs at 70% of peak bandwidth, what fraction of peak must the 4-bit kernel reach just to break even?",
+  "answer": "FP8 KV per token = 2 × 32 × 8 × 128 × 1 B = 65,536 B. Per request: 8,192 × 65,536 B = 512 MiB. Batch of 64: 34.36 GB.\nNVFP4: 34.36 × 4.5/8 = 19.33 GB.\n\nFP8 step: (16.06 + 34.36) GB / 4.8 TB/s = 50.42 / 4.8 ≈ **10.5 ms**.\nNVFP4 step: (16.06 + 19.33) / 4.8 = 35.39 / 4.8 ≈ **7.37 ms**, a 1.42x ceiling (not 2x, because weights don't shrink and the scales cost 0.5 bit).\n\nBreak-even: x = 0.7 × 35.39 / 50.42 ≈ **0.49**. The 4-bit kernel must hit about 49% of peak bandwidth to tie an FP8 kernel at 70%. The paper above measured vLLM's existing NVFP4 path at 10–20%, which is why it lost to FP8, and its new kernel at 67–75%, which is why it wins."
+ }
+}
